@@ -5,12 +5,81 @@ declare(strict_types=1);
 namespace Pushword\Api\Tests\Controller;
 
 use PHPUnit\Framework\Attributes\Group;
+use Symfony\Bundle\FrameworkBundle\KernelBrowser;
 use Symfony\Bundle\FrameworkBundle\Test\WebTestCase;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Routing\RouterInterface;
 
 #[Group('integration')]
 final class DocsApiControllerTest extends WebTestCase
 {
+    public function testPublicDiscoverySeparatesPageContractsFromAdminActions(): void
+    {
+        $client = self::createClient();
+        $index = $this->getDocs($client, ['format' => 'agent', 'section' => 'pages']);
+        self::assertIsArray($index['paths']);
+        self::assertSame('GET PUT PATCH DELETE', $index['paths']['/api/page/{host}/{slug}']);
+        self::assertSame('POST', $index['paths']['/api/pages/{id}/draft']);
+        self::assertArrayNotHasKey('/api/admin/page', $index['paths']);
+        self::assertArrayNotHasKey('/api/page-scan', $index['paths']);
+
+        $spec = $this->getDocs($client, ['section' => 'pages']);
+        self::assertSame('3.1.0', $spec['openapi']);
+        self::assertIsArray($spec['paths']);
+        self::assertSame(array_keys($index['paths']), array_keys($spec['paths']));
+        self::assertIsArray($spec['x-pushword-page-properties']);
+        self::assertArrayHasKey('localhost.dev', $spec['x-pushword-page-properties']);
+        self::assertIsArray($spec['components']);
+        self::assertIsArray($spec['components']['securitySchemes']);
+        self::assertSame(['bearerAuth'], array_keys($spec['components']['securitySchemes']));
+
+        $snapshot = $this->getDocs($client, ['operation' => 'GET /api/content/snapshot.tar.gz']);
+        self::assertIsArray($snapshot['components']);
+        self::assertIsArray($snapshot['components']['securitySchemes']);
+        self::assertSame(['bearerAuth', 'snapshotKey'], array_keys($snapshot['components']['securitySchemes']));
+    }
+
+    public function testEveryInstalledAdminActionHasTheSameRouteAndAnApiContract(): void
+    {
+        $client = self::createClient();
+        $client->request('GET', '/api/docs');
+        self::assertResponseIsSuccessful();
+        $content = $client->getResponse()->getContent();
+        self::assertIsString($content);
+        $spec = json_decode($content, true, flags: \JSON_THROW_ON_ERROR);
+        self::assertIsArray($spec);
+        $paths = $spec['paths'];
+        self::assertIsArray($paths);
+        $router = self::getContainer()->get(RouterInterface::class);
+        $routes = $router->getRouteCollection();
+        self::assertNotNull($routes->get('admin_page_index'));
+        foreach ($routes->all() as $name => $route) {
+            $path = $route->getPath();
+            $admin = '/admin' === $path || str_starts_with($path, '/admin/');
+            if ($admin) {
+                $api = $routes->get('pushword_api_admin_'.$name);
+                self::assertNotNull($api, $name);
+                $path = '/api'.$path;
+                self::assertSame($path, $api->getPath());
+                self::assertSame($route->getMethods(), $api->getMethods());
+                self::assertSame($route->getRequirements(), $api->getRequirements());
+                self::assertSame($route->getDefaults() + ['_pushword_admin_route' => $name], $api->getDefaults());
+            } elseif (! str_starts_with($path, '/api/') || str_starts_with($path, '/api/admin')) {
+                continue;
+            }
+
+            $operations = $paths[$path] ?? null;
+            self::assertIsArray($operations, $path);
+            foreach ($route->getMethods() ?: ['GET', 'POST'] as $method) {
+                $operation = $operations[strtolower($method)] ?? null;
+                self::assertIsArray($operation, $method.' '.$path);
+                if ($admin) {
+                    self::assertSame($name, $operation['x-pushword-admin-route']);
+                }
+            }
+        }
+    }
+
     public function testDocsIsPublicAndListsKnownRoutes(): void
     {
         $client = self::createClient();
@@ -141,5 +210,22 @@ final class DocsApiControllerTest extends WebTestCase
         self::assertSame('int', $priority['type'] ?? null);
         self::assertArrayHasKey('subtitle', $devApp, 'root-declared properties fall through to the app');
         self::assertArrayHasKey('toc', $devApp, 'bundle-declared properties are exposed');
+    }
+
+    /**
+     * @param array<string, string> $query
+     *
+     * @return array<mixed>
+     */
+    private function getDocs(KernelBrowser $client, array $query): array
+    {
+        $client->request('GET', '/api/docs', $query);
+        self::assertResponseIsSuccessful();
+        $content = $client->getResponse()->getContent();
+        self::assertIsString($content);
+        $document = json_decode($content, true, flags: \JSON_THROW_ON_ERROR);
+        self::assertIsArray($document);
+
+        return $document;
     }
 }
